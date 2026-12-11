@@ -23,7 +23,7 @@ from witness_client import ExchangePending, RenderOptions, RenderRejected, Rende
 from . import angle, patch, prompts
 from .tiltpick import add_mid_tilt
 from .powfix import fix_unary_pow
-from .budget import CREDIT_LIMIT, PRICING, SAFETY, Budget, worst_case
+from .budget import CREDIT_LIMIT, PRICING, SAFETY, TOKENS_PER_IMAGE, Budget, call_credits, worst_case
 from .fallback import fallback_module
 from .images import data_url, object_closeup, photo_background, png_data_url, to_jpeg, view_sheet, zoomed_views
 
@@ -584,6 +584,7 @@ class Call:
     max_output_tokens: int
     text: dict[str, Any] | None = None
     estimate: float = 0.0
+    full: float = 0.0
 
 
 def extract_source(text: str) -> str | None:
@@ -829,7 +830,8 @@ class Pipeline:
             text_chars = len(call.instructions) + sum(len(c.get("text", "")) for c in call.content)
             images = sum(1 for c in call.content if c["type"] == "input_image")
             call.estimate = worst_case(call.model, text_chars, images, call.max_output_tokens)
-            admitted.append(call if self.budget.reserve(call.estimate) else None)
+            call.full = call_credits(call.model, int(text_chars / 2.5) + images * TOKENS_PER_IMAGE, call.max_output_tokens)
+            admitted.append(call if self.budget.reserve(call.estimate, call.full) else None)
         futures = [pool.submit(self._dispatch, call) if call is not None else None for call in admitted]
         return [future.result() if future is not None else None for future in futures]
 
@@ -863,7 +865,7 @@ class Pipeline:
                 raise
             raise CallFailed(f"call {call.request_id}: {error}") from error
         finally:
-            self.budget.settle(call.estimate, call.model, usage)
+            self.budget.settle(call.estimate, call.model, usage, call.full)
 
     def _create(self, request_id: int, params: dict[str, Any]) -> Response:
         waits = iter(OVERLOAD_WAITS)

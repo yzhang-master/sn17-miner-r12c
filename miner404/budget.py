@@ -9,6 +9,7 @@ CREDIT_LIMIT = 3_000_000
 CALL_LIMIT = PRICING["calls_per_prompt"]
 LONG_CONTEXT = PRICING["long_context_above_input_tokens"]
 SAFETY = 0.03
+HARD_ROOM = 0.01
 TOKENS_PER_IMAGE = 3000
 CHARS_PER_TOKEN = 3.0
 
@@ -36,6 +37,7 @@ class Budget:
         self.credits = 0.0
         self._reserved_calls = 0
         self._reserved_credits = 0.0
+        self._reserved_full = 0.0
 
     def allows(self, estimates: list[float], keep_calls: int = 0, keep_credits: float = 0.0) -> bool:
         with self._lock:
@@ -43,22 +45,26 @@ class Budget:
             credits = self.credits + self._reserved_credits + sum(estimates) + keep_credits
             return calls <= CALL_LIMIT and credits <= CREDIT_LIMIT * (1 - SAFETY)
 
-    def reserve(self, estimate: float) -> bool:
+    def reserve(self, estimate: float, full: float | None = None) -> bool:
         with self._lock:
             if (self.calls + self._reserved_calls + 1 > CALL_LIMIT
                     or self.credits + self._reserved_credits + estimate > CREDIT_LIMIT * (1 - SAFETY)):
                 return False
+            if full is not None and self.credits + self._reserved_full + full > CREDIT_LIMIT * (1 - HARD_ROOM):
+                return False
             self._reserved_calls += 1
             self._reserved_credits += estimate
+            self._reserved_full += full if full is not None else estimate
             return True
 
-    def settle(self, estimate: float, model: str, usage: object | None) -> None:
+    def settle(self, estimate: float, model: str, usage: object | None, full: float | None = None) -> None:
         if usage is not None:
             charged = call_credits(model, getattr(usage, "input_tokens", 0), getattr(usage, "output_tokens", 0))
         else:
-            charged = estimate
+            charged = max(estimate, full or 0.0)
         with self._lock:
             self._reserved_calls -= 1
             self._reserved_credits -= estimate
+            self._reserved_full -= full if full is not None else estimate
             self.calls += 1
             self.credits += charged
