@@ -60,6 +60,8 @@ CRITIQUE_ID = 9400
 TEXT_READ_ID = 9985
 TEXT_CHECK_ID = 9984
 JUDGE_DRAW = 0.7
+VETO_CHILD_FIRST = 2
+VETO_PARENT_FIRST = 4
 CHECK_SEVERITY = 5
 
 LEVEL_VIEW = RenderOptions(thetas=(0,), phis=(0,), img_size=384, gap=0, bg_color="ffffff", lighting="neutral")
@@ -558,7 +560,7 @@ class Step:
     patch: bool = False
     info: tuple[str, ...] = ()
     nudge: str = ""
-    gate_views: int = 2
+    gate_views: int = 4
 
 
 @dataclass(frozen=True)
@@ -756,9 +758,10 @@ class Pipeline:
                 if spent + worst_case(model, text, 7, cap) > usable:
                     return False
                 spent += rewrite_cost(step)
-                if spent + 2 * judge > usable:
+                asks = max(1, min(step.gate_views, 4))
+                if spent + asks * judge > usable:
                     return False
-                spent += 2 * SELECT_CALL_CREDITS
+                spent += asks * SELECT_CALL_CREDITS
             return True
 
         xhigh = [i for i in range(len(rest) - 1, -1, -1) if rest[i].rewrites and rest[i].rewrites[0] == (SOL, "xhigh")]
@@ -798,7 +801,11 @@ class Pipeline:
             return False
         image = lambda b: {"type": "input_image", "image_url": data_url(b), "detail": "high"}
         asks = ((parent.shots[0], child.shots[0], "slightly left of the front", True),
-                (child.shots[1], parent.shots[1], "slightly right of the front", False))[:views]
+                (child.shots[1], parent.shots[1], "slightly right of the front", False),
+                (child.shots[2], parent.shots[2], "the front, from slightly below", False),
+                (parent.shots[3], child.shots[3], "the front, from slightly above", True))[:views]
+        if len(parent.shots) < len(asks) or len(child.shots) < len(asks):
+            asks = asks[:min(len(parent.shots), len(child.shots), 2)]
         calls = [Call(request_id + offset, SOL, prompts.JUDGE_SYSTEM, [
             {"type": "input_text", "text": "Reference image (target object):"}, self.target,
             {"type": "input_text", "text": "3D model 1:"}, image(first),
@@ -807,15 +814,19 @@ class Pipeline:
             text=prompts.judge_schema()) for offset, (first, second, angle, _) in enumerate(asks)]
         gaps = []
         notes = []
+        vetoed = False
         for (_, _, angle, parent_first), reply in zip(asks, self.run_stage(pool, calls), strict=True):
             try:
                 answer = json.loads(reply.output_text) if reply is not None else None
                 one, two = float(answer["penalty_1"]), float(answer["penalty_2"])
             except (ValueError, TypeError, KeyError, AttributeError):
                 continue
-            gaps.append(one - two if parent_first else two - one)
+            gap = one - two if parent_first else two - one
+            gaps.append(gap)
+            if gap <= (-VETO_PARENT_FIRST if parent_first else -VETO_CHILD_FIRST):
+                vetoed = True
             notes.append((f"from {angle}", parent_first, str(answer.get("issues", ""))))
-        kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW
+        kept = bool(gaps) and sum(gaps) / len(gaps) >= -JUDGE_DRAW and not vetoed
         self.gate_notes = gate_notes(notes, kept)
         return kept
 
@@ -920,7 +931,7 @@ class Pipeline:
                 candidate.paints = zoomed_views(front, paint=painted)
             except Exception:
                 candidate.paints = []
-        candidate.shots = judge_shots(front)[:2]
+        candidate.shots = judge_shots(front)
         return candidate
 
     def modules(self, pool: ThreadPoolExecutor, calls: list[Call], names: list[str],
@@ -1242,7 +1253,7 @@ class Pipeline:
         kept = list(survivors)
         for owner, child in zip(owners, children, strict=True):
             if child is not None:
-                if self.judge_pick(pool, survivors[owner], child, select_id + 2 * owner, index, step.gate_views):
+                if self.judge_pick(pool, survivors[owner], child, select_id + 4 * owner, index, step.gate_views):
                     kept[owner] = child
                 self.history.append((index, child.notes, kept[owner] is child))
                 self.changes.append((index, code_changes(survivors[owner].raw, child.raw), kept[owner] is child))
